@@ -1,5 +1,5 @@
 /* Abre sem internet; com internet, sempre busca a versão nova. */
-const C = 'vd-ccdb5eb355', ARQ = ['./', 'manifest.webmanifest', 'icone-192.png'];
+const C = 'vd-c7580c6b68', ARQ = ['./', 'manifest.webmanifest', 'icone-192.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(C).then(c => c.addAll(ARQ)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x.startsWith('vd-') && x !== C).map(x => caches.delete(x)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {
