@@ -136,6 +136,7 @@ input,select,textarea{border-radius:13px;background:var(--solido);min-height:42p
 <div id="trava" hidden><form><h1>Acesso protegido</h1><p><label for="senha-trava">Senha</label><br><input id="senha-trava" type="password" autocomplete="current-password" required></p><p class="erro" role="alert"></p><button class="btn ouro">Abrir</button></form></div>
 <noscript>Este aplicativo precisa de JavaScript.</noscript>
 <script>
+const VERSAO = '215cd90a5a';
 /* Regras puras: sem tela e sem armazenamento. Testadas em testes/nucleo.test.js */
 const N = (() => {
   const pad = n => String(n).padStart(2, '0');
@@ -276,10 +277,12 @@ if (typeof module !== 'undefined') module.exports = N;
 
 /* Estado, gravação no aparelho, senha opcional, cópia de segurança e desfazer. */
 const D = (() => {
-  const CHAVE = 'vd.v2', enc = new TextEncoder(), dec = new TextDecoder();
+  /* REGRA: a chave nunca muda. Mudou o formato, suba ESQUEMA e escreva a migração; nunca descarte campo. */
+  const ESQUEMA = 2, MIGRACOES = {};
+  const CHAVE = 'vd.v2', COPIA = 'vd.copia', VER = 'vd.versao', enc = new TextEncoder(), dec = new TextDecoder();
   const vazio = () => ({ v: 2, office: { nome: 'Vanessa Delpino Dalpiva', oab: 'OAB/PR 62.863', cidade: 'Foz do Iguaçu/PR', site: 'https://vanessadelpino.lovable.app', whats: '', email: '', endereco: '', valorHora: 0, custos: 0, horas: 80, tributos: 0, validade: 15, reserva: 3, bloqueio: 10, tema: 'auto' },
     contacts: [], cases: [], quotes: [], expenses: [], tasks: [], templates: [], faixas: { PR: '0;4' }, faixasFonte: { PR: 'Lei estadual 18.573/2015 (conferir vigência e progressividade)' }, feriados: [], caixa: {}, triagem: { assets: [] }, seq: 0, backup: '', demo: false });
-  let s = vazio(), senhaChave = null, sal = null, antes = null, falha = '';
+  let s = vazio(), senhaChave = null, sal = null, antes = null, falha = '', travado = false;
   const b64 = a => { let t = ''; new Uint8Array(a).forEach(x => t += String.fromCharCode(x)); return btoa(t); };
   const de64 = t => Uint8Array.from(atob(t), c => c.charCodeAt(0));
   const derivar = async (senha, salt) => crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: 250000, hash: 'SHA-256' }, await crypto.subtle.importKey('raw', enc.encode(senha), 'PBKDF2', false, ['deriveKey']), { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
@@ -287,8 +290,10 @@ const D = (() => {
   async function decifrar(pac, senha) { const salt = de64(pac.salt), chave = await derivar(senha, salt); const t = dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: de64(pac.iv) }, chave, de64(pac.dados))); return { obj: JSON.parse(t), chave, salt }; }
   /* Só aceita o formato esperado; o resto volta ao padrão. */
   function validar(o) {
-    if (!o || typeof o !== 'object' || o.v !== 2) throw new Error('Arquivo não reconhecido.');
-    const base = vazio();
+    if (!o || typeof o !== 'object' || !Number.isInteger(o.v)) throw new Error('Arquivo não reconhecido.');
+    if (o.v > ESQUEMA) throw new Error('Dados de uma versão mais nova do app.');
+    while (o.v < ESQUEMA) { if (!MIGRACOES[o.v]) throw new Error('Sem migração para estes dados.'); o = MIGRACOES[o.v](o); }
+    const base = { ...o, ...vazio() };
     for (const k of Object.keys(base)) if (o[k] !== undefined && Array.isArray(base[k]) === Array.isArray(o[k]) && typeof base[k] === typeof o[k]) base[k] = k === 'office' ? { ...base.office, ...o.office } : o[k];
     for (const k of ['contacts', 'cases', 'quotes', 'expenses', 'tasks', 'templates']) base[k] = base[k].filter(x => x && typeof x === 'object' && /^[\w-]+$/.test(x.id));
     base.quotes.forEach(q => q.payments = Array.isArray(q.payments) ? q.payments : []);
@@ -298,6 +303,7 @@ const D = (() => {
   }
   let fila = Promise.resolve();
   function gravar() {
+    if (travado) return fila;
     const copia = JSON.parse(JSON.stringify(s));
     return fila = fila.then(async () => {
       try { localStorage.setItem(CHAVE, JSON.stringify(senhaChave ? await cifrar(copia, senhaChave, sal) : copia)); falha = ''; }
@@ -307,7 +313,22 @@ const D = (() => {
   return {
     get s() { return s; }, get falha() { return falha; }, get protegido() { return !!senhaChave; },
     bruto() { try { return JSON.parse(localStorage.getItem(CHAVE) || 'null'); } catch { return null; } },
-    carregar() { const b = this.bruto(); if (b && !b.cif) try { s = validar(b); } catch { falha = 'Dados gravados ilegíveis.'; } return !!b?.cif; },
+    carregar(versao) {
+      let cru = null;
+      try {
+        cru = localStorage.getItem(CHAVE);
+        /* Antes da versão nova mexer em qualquer coisa, guarda os dados como estavam. */
+        if (versao && localStorage.getItem(VER) !== versao) { if (cru) localStorage.setItem(COPIA, cru); localStorage.setItem(VER, versao); }
+        navigator.storage?.persist?.();
+      } catch { falha = 'Este navegador não deixa guardar dados.'; }
+      if (!cru) return false;
+      try { const b = JSON.parse(cru); if (b.cif) return true; s = validar(b); }
+      catch { travado = true; falha = 'Não consegui ler os dados. Nada será gravado por cima: fale com o suporte.'; }
+      return false;
+    },
+    travar(motivo) { travado = true; falha = motivo; },
+    get temCopia() { try { return !!localStorage.getItem(COPIA); } catch { return false; } },
+    voltarCopia() { const c = localStorage.getItem(COPIA); if (!c) return false; travado = true; localStorage.setItem(CHAVE, c); return true; },
     async abrir(senha) { const r = await decifrar(this.bruto(), senha); s = validar(r.obj); senhaChave = r.chave; sal = r.salt; },
     trancar() { senhaChave = null; sal = null; s = vazio(); },
     async definirSenha(senha) { if (senha) { sal = crypto.getRandomValues(new Uint8Array(16)); senhaChave = await derivar(senha, sal); } else { senhaChave = null; sal = null; } await gravar(); },
@@ -722,13 +743,14 @@ telas.perfil = () => cab('PERFIL', 'O escritório', 'O que já foi informado e o
 const fAj = [['nome', 'Nome profissional', 'text', { obr: true }], ['oab', 'OAB', 'text'], ['cidade', 'Cidade/UF', 'text'], ['endereco', 'Endereço', 'text'], ['whats', 'WhatsApp', 'tel'], ['email', 'E-mail', 'email'], ['site', 'Site', 'url'], ['valorHora', 'Valor da hora (R$)', 'dinheiro'], ['custos', 'Custos mensais (R$)', 'dinheiro'], ['horas', 'Horas faturáveis por mês', 'number', { min: 1 }], ['tributos', 'Tributos (%)', 'number', { min: 0 }], ['validade', 'Validade da proposta (dias)', 'number', { min: 1 }], ['reserva', 'Reserva de caixa (meses)', 'number', { min: 0 }], ['bloqueio', 'Trancar após minutos parado', 'number', { min: 1 }], ['tema', 'Tema', 'select', { op: [['auto', 'Do aparelho'], ['claro', 'Claro'], ['escuro', 'Escuro']] }]];
 telas.ajustes = () => cab('AJUSTES', 'Ajustes e segurança', 'Os dados ficam só neste navegador, neste aparelho.')
   + painel('Escritório', `<form data-aj>${campos(fAj, D.s.office)}<button type="submit" class="btn ouro">Salvar ajustes</button></form>`)
-  + `<div class="grade g2">${painel('Senha', `<p>${D.protegido ? 'Dados cifrados com a sua senha.' : 'Sem senha: quem usar este navegador vê os dados.'}</p><div class="acoes">${bt(D.protegido ? 'Trocar senha' : 'Criar senha', 'senha', '', 'ouro')}${D.protegido ? bt('Trancar agora', 'trancar') + bt('Remover senha', 'semSenha') : ''}</div>`)}${painel('Cópia de segurança', `<p>Última: ${D.s.backup ? N.br(D.s.backup) : 'nunca'}</p><div class="acoes">${bt('Baixar cópia', 'backup', '', 'ouro')}${bt('Restaurar', 'restaurar')}${bt('Carregar exemplo fictício', 'exemplo')}${bt('Apagar tudo', 'apagarTudo', '', 'perigo')}</div>`)}${painel('Feriados locais e suspensões', `<form data-fer>${campos([['lista', 'Uma data por linha (dd/mm/aaaa)', 'area']], { lista: D.s.feriados.map(N.br).join('\n') })}<button type="submit" class="btn linha">Salvar datas</button></form>`)}${painel('Alíquotas do ITCMD', `<form data-itc>${campos([['uf', 'Estado', 'select', { op: UFS }], ['faixas', 'Faixas "até;alíquota" (0 = sem teto)', 'area', { ph: '100000;2\n0;4' }], ['fonte', 'Lei e vigência', 'text', { cheio: true }]], { uf: 'PR', faixas: D.s.faixas.PR, fonte: D.s.faixasFonte.PR })}<button type="submit" class="btn linha">Salvar alíquotas</button></form>` + nota('A EC 132/2023 tornou o ITCMD progressivo. Confira a lei do estado na data do óbito.', 'atencao'))}</div>`
+  + `<div class="grade g2">${painel('Senha', `<p>${D.protegido ? 'Dados cifrados com a sua senha.' : 'Sem senha: quem usar este navegador vê os dados.'}</p><div class="acoes">${bt(D.protegido ? 'Trocar senha' : 'Criar senha', 'senha', '', 'ouro')}${D.protegido ? bt('Trancar agora', 'trancar') + bt('Remover senha', 'semSenha') : ''}</div>`)}${painel('Cópia de segurança', `<p>Última: ${D.s.backup ? N.br(D.s.backup) : 'nunca'}</p><div class="acoes">${bt('Baixar cópia', 'backup', '', 'ouro')}${bt('Restaurar', 'restaurar')}${D.temCopia ? bt('Voltar à cópia de antes da atualização', 'voltarCopia') : ''}${bt('Carregar exemplo fictício', 'exemplo')}${bt('Apagar tudo', 'apagarTudo', '', 'perigo')}</div>`)}${painel('Feriados locais e suspensões', `<form data-fer>${campos([['lista', 'Uma data por linha (dd/mm/aaaa)', 'area']], { lista: D.s.feriados.map(N.br).join('\n') })}<button type="submit" class="btn linha">Salvar datas</button></form>`)}${painel('Alíquotas do ITCMD', `<form data-itc>${campos([['uf', 'Estado', 'select', { op: UFS }], ['faixas', 'Faixas "até;alíquota" (0 = sem teto)', 'area', { ph: '100000;2\n0;4' }], ['fonte', 'Lei e vigência', 'text', { cheio: true }]], { uf: 'PR', faixas: D.s.faixas.PR, fonte: D.s.faixasFonte.PR })}<button type="submit" class="btn linha">Salvar alíquotas</button></form>` + nota('A EC 132/2023 tornou o ITCMD progressivo. Confira a lei do estado na data do óbito.', 'atencao'))}</div>`
   + nota('Antes de usar com dados reais de clientes: backup testado, senha forte, aparelho protegido e revisão de LGPD.', 'ruim');
 const fSenha = [['a', 'Nova senha (8 ou mais caracteres)', 'password', { obr: true }], ['b', 'Repita', 'password', { obr: true }]];
 acoes.senha = () => janela('Senha de acesso', nota('Se esquecer a senha, os dados não podem ser recuperados. Guarde uma cópia de segurança.', 'ruim') + campos(fSenha), async f => { const a = f.elements.a.value; if (a.length < 8) return 'Use pelo menos 8 caracteres.'; if (a !== f.elements.b.value) return 'As senhas não conferem.'; if (!window.crypto?.subtle) return 'Este navegador não permite cifrar aqui.'; await D.definirSenha(a); setTimeout(() => ir()); aviso('Senha criada.'); });
 acoes.semSenha = () => confirmar('Remover a senha deixa os dados legíveis neste navegador.', () => D.definirSenha('').then(() => ir()));
 acoes.backup = () => janela('Baixar cópia', campo(['s', 'Senha do arquivo (opcional, recomendado)', 'password']), async f => { if (f.elements.s.value && !window.crypto?.subtle) return 'Este navegador não permite cifrar aqui. Deixe a senha vazia ou use o Chrome/Edge.'; const txt = await D.exportar(f.elements.s.value); D.mudar(s => s.backup = N.hoje()); baixar(`copia-escritorio-${N.hoje()}.json`, txt, 'application/json'); setTimeout(() => ir()); aviso('Cópia gerada. Guarde em local seguro.'); }, 'Baixar');
 acoes.restaurar = () => escolherArquivo('.json', t => janela('Restaurar cópia', nota('Substitui os dados atuais. Dá para desfazer logo em seguida.', 'ruim') + campo(['s', 'Senha do arquivo, se houver', 'password']), async f => { try { await D.importar(t, f.elements.s.value); } catch { return 'Senha errada ou arquivo inválido.'; } setTimeout(() => ir('inicio')); aviso('Cópia restaurada.', true); }, 'Restaurar'));
+acoes.voltarCopia = () => confirmar('Voltar aos dados de antes da última atualização do app? O que foi lançado depois dela se perde.', () => { if (D.voltarCopia()) location.reload(); }, 'Voltar');
 acoes.apagarTudo = () => confirmar('Apagar todos os dados deste navegador? Baixe uma cópia antes.', () => { D.apagarTudo(); passo = 1; msgSel = ''; ir('inicio'); aviso('Dados apagados.', true); }, 'Apagar');
 acoes.excluir = arg => { const [col, id] = arg.split(':'); confirmar('Excluir este registro? Você pode desfazer logo depois.', () => { D.remover(col, id); ir(col === 'cases' ? 'casos' : undefined); aviso('Excluído.', true); }, 'Excluir'); };
 acoes.exemplo = () => {
@@ -838,11 +860,11 @@ const acordar = () => { clearTimeout(parado); parado = setTimeout(() => { if (D.
 addEventListener('hashchange', rota);
 $('.pular').addEventListener('click', e => { e.preventDefault(); $('#app').focus(); });
 document.addEventListener('change', e => { if (passo === 4 && e.target.name === 'base') desenhar(); });
-addEventListener('storage', e => { if (e.key === 'vd.v2') aviso('Os dados mudaram em outra aba. Recarregue antes de continuar.'); });
+addEventListener('storage', e => { if (e.key === 'vd.v2') { D.travar('Os dados mudaram em outra aba. Recarregue esta página antes de continuar.'); aviso(D.falha); }; });
 document.addEventListener('falha', () => aviso(D.falha));
 
 $('#nav').innerHTML = MENU.map(([id, n, ic]) => `<button type="button" data-a="ir" data-v="${id}"><span aria-hidden="true">${ic}</span>${n}</button>`).join('');
-if (D.carregar()) bloquear(); else { rota(); if (D.falha) aviso(D.falha); }
+if (D.carregar(VERSAO)) bloquear(); else { rota(); if (D.falha) aviso(D.falha); }
 acordar();
 
 /* Ícones, menu "Mais" no celular, entrada animada, Ctrl+K e instalação no celular. */
